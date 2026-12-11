@@ -1,0 +1,195 @@
+version: "3.8"
+
+services:
+  __APP_ID__:
+    # Gonic Subsonic API music server,
+    # packaged unmodified from the
+    # official sentriz/gonic Docker Hub
+    # image, version-pinned to the
+    # v0.23.0 tag for amd64 and arm64
+    # (verified from the Docker Hub
+    # API), not latest. Gonic is GPL-3.0
+    # licensed (see upstream-
+    # LICENSE.txt) and the Gonic name is
+    # a trademark of its owner (see the
+    # .lang, disclosed in all 26
+    # languages). One container, one
+    # published port, no external
+    # database: the embedded SQLite
+    # database, your music, podcasts,
+    # playlists and cache live in the
+    # app data folder below. Put music
+    # files in the music subfolder, then
+    # start a scan from the admin web UI
+    # and connect any Subsonic client.
+    image: sentriz/gonic:v0.23.0
+    container_name: __APP_ID__
+    restart: unless-stopped
+    # Admin web UI and Subsonic API only
+    # (port 80 inside the container) at
+    # <NAS>:18509. Upstream seeds the
+    # fixed default login admin/admin;
+    # this package rotates it to a
+    # random generated password on first
+    # start (see entrypoint below) and
+    # verifies the fixed default is
+    # rejected, so log in as admin with
+    # the password in data/initial-
+    # password.txt in the app data
+    # folder and change it. Traffic is
+    # plain unencrypted HTTP; trusted
+    # LAN only, never expose it to the
+    # internet. This is the only
+    # published port.
+    ports:
+      - "18509:80"
+    # App data folder: data holds the
+    # SQLite database and the generated
+    # initial password, music holds your
+    # music files (mounted read-only),
+    # podcasts holds downloaded podcast
+    # episodes, playlists holds m3u
+    # playlists and cache holds
+    # transcodes and covers. Back the
+    # whole folder up; deleting it
+    # deletes the database, accounts and
+    # everything in it.
+    volumes:
+      - /Volume1/DockerAppData/__APP_ID__/data/data:/data
+      - /Volume1/DockerAppData/__APP_ID__/data/music:/music:ro
+      - /Volume1/DockerAppData/__APP_ID__/data/podcasts:/podcasts
+      - /Volume1/DockerAppData/__APP_ID__/data/playlists:/playlists
+      - /Volume1/DockerAppData/__APP_ID__/data/cache:/cache
+    # Configuration by environment only;
+    # no credentials are set here. The
+    # image defaults already point the
+    # database, music, podcast, playlist
+    # and cache paths at the volumes
+    # above and listen on port 80.
+    # Jukebox mode (server-side playback
+    # through mpv and a sound device)
+    # and the expvar debug endpoint stay
+    # off.
+    environment:
+      - TZ=${TZ:-Asia/Shanghai}
+      - no_proxy=127.0.0.1,localhost
+      - GONIC_JUKEBOX_ENABLED=false
+      - GONIC_EXPVAR=false
+    # user: "0:0" is DELIBERATE and
+    # required: the official image has
+    # no USER, binds port 80 and writes
+    # the data folder as root, and the
+    # wrapper below must write the
+    # generated initial password into
+    # the TOS data folder; gonic itself
+    # also runs as root inside the
+    # container (no privilege drop
+    # upstream). No privileged mode,
+    # host networking or device access
+    # is needed beyond binding the
+    # container port 80 as root inside
+    # the container.
+    user: "0:0"
+    # Third-party connection disclosure:
+    # by default the server sends
+    # nothing out. Only when a user or
+    # administrator configures it does
+    # gonic contact Last.fm
+    # (ws.audioscrobbler.com, scrobbling
+    # and artist info, needs an API key
+    # set in the admin UI and a linked
+    # account), ListenBrainz
+    # (api.listenbrainz.org, scrobbling
+    # with a user token), MusicBrainz
+    # (musicbrainz.org, artist metadata)
+    # or the podcast RSS feeds and
+    # episode files an administrator
+    # adds. No analytics or telemetry.
+    # Privacy: accounts (passwords are
+    # stored in the SQLite database, as
+    # Subsonic clients need them),
+    # listening history, playlists and
+    # the generated initial password
+    # live in the app data folder on
+    # this NAS; anyone who can read that
+    # folder can read them, so keep the
+    # LAN trusted and back the folder
+    # up. This is disclosed in the .lang
+    # in all 26 languages. Entrypoint
+    # wrapper: on first start it
+    # generates a random admin password
+    # into /data/initial-password.txt
+    # (mode 600), starts gonic, logs in
+    # with the upstream fixed
+    # admin/admin default, changes the
+    # password through the official
+    # admin form, and verifies via the
+    # Subsonic ping endpoint that the
+    # old password fails and the
+    # generated one works; if
+    # verification fails it stops the
+    # server and exits so the fixed
+    # default is never left serving, and
+    # the next start retries. Between
+    # the server first answering and the
+    # rotation completing (seconds on
+    # first start) the fixed default is
+    # briefly live on the LAN.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - |
+        mkdir -p /data /music /podcasts /playlists /cache
+        if [ ! -s /data/initial-password.txt ] && [ ! -e /data/gonic.db ]; then
+          head -c 18 /dev/urandom | od -An -tx1 | tr -d ' \n' > /data/initial-password.txt
+          chmod 600 /data/initial-password.txt
+        fi
+        if [ -s /data/initial-password.txt ] && [ ! -e /data/.initial-password-rotated ]; then
+          port=${GONIC_LISTEN_ADDR##*:}
+          [ -n "$port" ] || port=80
+          /sbin/tini -- gonic &
+          pid=$!
+          trap 'kill -TERM $pid 2>/dev/null' TERM INT
+          i=0
+          until wget -Y off -q -O /dev/null "http://127.0.0.1:$port/admin/login" 2>/dev/null; do
+            kill -0 $pid 2>/dev/null || exit 1
+            i=$((i+1)); [ $i -gt 60 ] && { kill $pid 2>/dev/null; exit 1; }
+            sleep 1
+          done
+          body='username=admin&password=admin'
+          headers=$(printf 'POST /admin/login_do HTTP/1.0\nHost: 127.0.0.1\nContent-Type: application/x-www-form-urlencoded\nContent-Length: %s\n\n%s' "${#body}" "$body" | nc -w 5 127.0.0.1 $port | tr -d '\r')
+          cookie=$(printf '%s' "$headers" | sed -n 's/.*[Ss]et-[Cc]ookie: \([^;]*\).*/\1/p' | head -1)
+          pw=$(cat /data/initial-password.txt)
+          body="password_one=$pw&password_two=$pw"
+          printf 'POST /admin/change_password_do?user=admin HTTP/1.0\nHost: 127.0.0.1\nCookie: %s\nContent-Type: application/x-www-form-urlencoded\nContent-Length: %s\n\n%s' "$cookie" "${#body}" "$body" | nc -w 5 127.0.0.1 $port > /dev/null || true
+          old=$(wget -Y off -q -O - "http://127.0.0.1:$port/rest/ping.view?u=admin&p=admin&v=1.16.1&c=tos&f=json" 2>/dev/null || true)
+          new=$(wget -Y off -q -O - "http://127.0.0.1:$port/rest/ping.view?u=admin&p=$pw&v=1.16.1&c=tos&f=json" 2>/dev/null || true)
+          case "$new" in *'"status":"ok"'*) ok=1;; *) ok=0;; esac
+          case "$old" in *'"status":"ok"'*) ok=0;; esac
+          if [ $ok -ne 1 ]; then
+            echo "initial password rotation failed; stopping" >&2
+            kill $pid 2>/dev/null; wait $pid 2>/dev/null; exit 1
+          fi
+          touch /data/.initial-password-rotated
+          wait $pid
+          exit $?
+        fi
+        exec /sbin/tini -- gonic
+    # Healthcheck: the image ships
+    # busybox wget; the probe HTTP-GETs
+    # the admin login page on port 80
+    # and requires a successful reply.
+    # start_period covers first-start
+    # database creation and password
+    # rotation.
+    healthcheck:
+      test: ["CMD", "wget", "-Y", "off", "-q", "-O", "/dev/null", "http://127.0.0.1:80/admin/login"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+x-app-meta:
+  web:
+    port: 18509
+    protocol: http
